@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+:root {
+  --moshwar-navy: #162542;
+  --moshwar-gold: #f7c137;
+}
+
+body {
+  font-family: 'Cairo', system-ui, -apple-system, sans-serif;
+  direction: rtl;
+}
