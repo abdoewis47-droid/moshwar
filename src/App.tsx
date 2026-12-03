@@ -35,6 +35,8 @@ interface DriverRow {
   wallet_balance: number;
   credit_limit: number | null;
   commission_override: number | null;
+  suspended_until?: string | null;
+  auto_suspend_reason?: string | null;
   national_id_image: string | null;
   license_image: string | null;
   car_license_image: string | null;
@@ -165,6 +167,12 @@ export default function App() {
   const [comfortPricing, setComfortPricing] = useState<TierPricing>({ base: 18, per_km: 8.5, per_min: 1.0, min_fare: 35 });
   const [maintenanceEnabled, setMaintenanceEnabled] = useState(false);
   const [maintenanceMessage, setMaintenanceMessage] = useState('التطبيق تحت الصيانة الدورية حالياً');
+  const [maxCancelRatePct, setMaxCancelRatePct] = useState(25);
+  const [minRidesForCancelCheck, setMinRidesForCancelCheck] = useState(5);
+  const [autoSuspendHours, setAutoSuspendHours] = useState(24);
+  const [minRatingThreshold, setMinRatingThreshold] = useState(3.5);
+  const [supportPhone, setSupportPhone] = useState('01000000000');
+  const [supportWhatsapp, setSupportWhatsapp] = useState('201000000000');
 
   const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
   const [topupAmounts, setTopupAmounts] = useState<Record<string, number>>({});
@@ -186,7 +194,7 @@ export default function App() {
         supabase
           .from('drivers')
           .select(
-            'profile_id, car_tier, car_make, car_model, car_year, car_color, plate_number, approval_status, rejection_reason, is_online, wallet_balance, credit_limit, commission_override, national_id_image, license_image, car_license_image, criminal_record_image, created_at, profiles(full_name, phone, rating_avg)'
+            'profile_id, car_tier, car_make, car_model, car_year, car_color, plate_number, approval_status, rejection_reason, is_online, wallet_balance, credit_limit, commission_override, suspended_until, auto_suspend_reason, national_id_image, license_image, car_license_image, criminal_record_image, created_at, profiles(full_name, phone, rating_avg)'
           )
           .order('created_at', { ascending: false }),
         supabase
@@ -215,7 +223,19 @@ export default function App() {
         supabase.from('app_config').select('key, value'),
       ]);
 
-      if (drvRes.data) setDrivers(drvRes.data as unknown as DriverRow[]);
+      if (drvRes.data) {
+        setDrivers(drvRes.data as unknown as DriverRow[]);
+      } else if (drvRes.error) {
+        const fallbackDrivers = await supabase
+          .from('drivers')
+          .select(
+            'profile_id, car_tier, car_make, car_model, car_year, car_color, plate_number, approval_status, rejection_reason, is_online, wallet_balance, credit_limit, commission_override, national_id_image, license_image, car_license_image, criminal_record_image, created_at, profiles(full_name, phone, rating_avg)'
+          )
+          .order('created_at', { ascending: false });
+        if (fallbackDrivers.data) {
+          setDrivers(fallbackDrivers.data as unknown as DriverRow[]);
+        }
+      }
       if (rideRes.data) {
         setRides(rideRes.data as unknown as RideRow[]);
       } else if (rideRes.error) {
@@ -261,6 +281,16 @@ export default function App() {
         if (map.maintenance_mode) {
           setMaintenanceEnabled(Boolean(map.maintenance_mode.enabled));
           setMaintenanceMessage(String(map.maintenance_mode.message_ar ?? 'التطبيق تحت الصيانة الدورية حالياً'));
+        }
+        if (map.driver_policies) {
+          setMaxCancelRatePct(Number(map.driver_policies.max_cancellation_rate_pct ?? 25));
+          setMinRidesForCancelCheck(Number(map.driver_policies.min_rides_for_cancel_check ?? 5));
+          setAutoSuspendHours(Number(map.driver_policies.auto_suspend_hours ?? 24));
+          setMinRatingThreshold(Number(map.driver_policies.min_rating_threshold ?? 3.5));
+        }
+        if (map.support_contact) {
+          setSupportPhone(String(map.support_contact.phone ?? '01000000000'));
+          setSupportWhatsapp(String(map.support_contact.whatsapp ?? '201000000000'));
         }
       }
     } finally {
@@ -440,6 +470,21 @@ export default function App() {
     await loadAll();
   }
 
+  async function clearTempSuspension(driverId: string) {
+    if (!supabase) return;
+    const { error } = await supabase
+      .from('drivers')
+      .update({ suspended_until: null, auto_suspend_reason: null })
+      .eq('profile_id', driverId);
+
+    setStatusMessage(
+      error
+        ? { text: error.message, isError: true }
+        : { text: 'تم فك الحظر المؤقت عن الكابتن بنجاح ويمكنه العمل الآن.' }
+    );
+    await loadAll();
+  }
+
   async function saveConfig() {
     if (!supabase) return;
     const { error } = await supabase.from('app_config').upsert([
@@ -447,9 +492,25 @@ export default function App() {
       { key: 'default_credit_limit', value: { amount: creditLimit } },
       { key: 'pricing_rules', value: { economy: economyPricing, comfort: comfortPricing } },
       { key: 'maintenance_mode', value: { enabled: maintenanceEnabled, message_ar: maintenanceMessage } },
+      {
+        key: 'driver_policies',
+        value: {
+          max_cancellation_rate_pct: Math.max(5, Math.min(90, Number(maxCancelRatePct) || 25)),
+          min_rides_for_cancel_check: Math.max(1, Number(minRidesForCancelCheck) || 5),
+          auto_suspend_hours: Math.max(1, Number(autoSuspendHours) || 24),
+          min_rating_threshold: Math.max(1, Math.min(5, Number(minRatingThreshold) || 3.5)),
+        },
+      },
+      {
+        key: 'support_contact',
+        value: {
+          phone: supportPhone.trim() || '01000000000',
+          whatsapp: supportWhatsapp.trim() || '201000000000',
+        },
+      },
     ]);
     setStatusMessage(
-      error ? { text: error.message, isError: true } : { text: 'تم حفظ إعدادات التشغيل والتسعير في Supabase.' }
+      error ? { text: error.message, isError: true } : { text: 'تم حفظ إعدادات التشغيل والتسعير وسياسات الحظر بنجاح.' }
     );
     await loadAll();
   }
@@ -464,12 +525,20 @@ export default function App() {
     return { onlineCount, pendingCount, completedCount: completedRides.length, activeCount: activeRides.length, totalRevenue, totalCommissions };
   }, [drivers, rides]);
 
+  function isTempSuspended(d: DriverRow): boolean {
+    if (!d.suspended_until) return false;
+    const ms = new Date(d.suspended_until).getTime();
+    return Number.isFinite(ms) && ms > Date.now();
+  }
+
   const filteredDrivers = useMemo(() => {
     const q = driverQuery.trim().toLowerCase();
     return drivers.filter((d) => {
+      const tempBlocked = Boolean(d.suspended_until && new Date(d.suspended_until).getTime() > Date.now());
       if (driverFilter === 'pending' && d.approval_status !== 'pending') return false;
       if (driverFilter === 'approved' && d.approval_status !== 'approved') return false;
-      if (driverFilter === 'blocked' && !['rejected', 'suspended'].includes(d.approval_status)) return false;
+      if (driverFilter === 'blocked' && !['rejected', 'suspended'].includes(d.approval_status) && !tempBlocked)
+        return false;
       if (!q) return true;
       const hay = `${d.profiles?.full_name ?? ''} ${d.profiles?.phone ?? ''} ${d.car_make} ${d.car_model} ${d.plate_number}`.toLowerCase();
       return hay.includes(q);
@@ -867,6 +936,14 @@ export default function App() {
                               <div className="text-[11px] text-slate-500 mt-0.5">
                                 {d.is_online ? 'متصل الآن' : 'غير متصل'}
                               </div>
+                              {isTempSuspended(d) && d.suspended_until && (
+                                <div className="mt-1 p-1.5 rounded bg-red-50 border border-red-200 text-[11px] text-red-700 leading-tight">
+                                  <div className="font-bold">
+                                    حظر مؤقت حتى {new Date(d.suspended_until).toLocaleString('ar-EG')}
+                                  </div>
+                                  {d.auto_suspend_reason && <div className="mt-0.5">{d.auto_suspend_reason}</div>}
+                                </div>
+                              )}
                             </td>
                             <td className="p-3 font-mono tabular-nums text-xs">
                               <div className={`font-bold ${d.wallet_balance < 0 ? 'text-red-700' : 'text-emerald-700'}`}>
@@ -931,6 +1008,16 @@ export default function App() {
                                   >
                                     <Ban className="w-3 h-3" />
                                     <span>إيقاف</span>
+                                  </button>
+                                )}
+                                {isTempSuspended(d) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void clearTempSuspension(d.profile_id)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-600 text-white rounded text-xs font-semibold whitespace-nowrap"
+                                  >
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    <span>فك الحظر المؤقت</span>
                                   </button>
                                 )}
                                 <input
@@ -1318,12 +1405,105 @@ export default function App() {
                   </div>
                 </div>
 
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-6">
+                  التسعيرة والعمولة وحدود المحفظة تتحدث لحظياً في تطبيقات الركاب والكباتن فور الحفظ.
+                </div>
+              </section>
+
+              <section className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                  <div>
+                    <h2 className="font-bold text-base">سياسات الحظر التلقائي وفك الحظر التلقائي وبيانات الدعم</h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      هذه القواعد يحددها الأدمن هنا وتُطبَّق تلقائياً عند تجاوز الكابتن لنسبة الإلغاء، وتظهر له بوضوح في شاشة التحليلات.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-sm">
+                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-1.5">
+                    <label className="block text-xs font-semibold text-slate-700">الحد الأقصى لنسبة الإلغاء (%)</label>
+                    <input
+                      type="number"
+                      min={5}
+                      max={90}
+                      value={maxCancelRatePct}
+                      onChange={(e) => setMaxCancelRatePct(Number(e.target.value))}
+                      className="w-full border border-slate-300 rounded px-3 py-1.5 font-mono bg-white"
+                    />
+                    <div className="text-[11px] text-slate-500">يتم حظر الكابتن مؤقتاً عند تخطي هذه النسبة</div>
+                  </div>
+
+                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-1.5">
+                    <label className="block text-xs font-semibold text-slate-700">الحد الأدنى للرحلات قبل التقييم</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={minRidesForCancelCheck}
+                      onChange={(e) => setMinRidesForCancelCheck(Number(e.target.value))}
+                      className="w-full border border-slate-300 rounded px-3 py-1.5 font-mono bg-white"
+                    />
+                    <div className="text-[11px] text-slate-500">خلال آخر 30 يوم من نشاط الكابتن</div>
+                  </div>
+
+                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-1.5">
+                    <label className="block text-xs font-semibold text-slate-700">مدة الحظر وفك الحظر التلقائي (ساعة)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={720}
+                      value={autoSuspendHours}
+                      onChange={(e) => setAutoSuspendHours(Number(e.target.value))}
+                      className="w-full border border-slate-300 rounded px-3 py-1.5 font-mono bg-white"
+                    />
+                    <div className="text-[11px] text-slate-500">ينفك الحظر تلقائياً بعد انقضاء هذه المدة</div>
+                  </div>
+
+                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-1.5">
+                    <label className="block text-xs font-semibold text-slate-700">الحد الأدنى الموصى به للتقييم</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={5}
+                      step={0.1}
+                      value={minRatingThreshold}
+                      onChange={(e) => setMinRatingThreshold(Number(e.target.value))}
+                      className="w-full border border-slate-300 rounded px-3 py-1.5 font-mono bg-white"
+                    />
+                    <div className="text-[11px] text-slate-500">يظهر كتنبيه جودة في صفحة الكابتن</div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm pt-2 border-t border-slate-100">
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">رقم هاتف الدعم الفني</label>
+                    <input
+                      type="text"
+                      value={supportPhone}
+                      onChange={(e) => setSupportPhone(e.target.value)}
+                      placeholder="01000000000"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">رقم واتساب الدعم (بصيغة دولية بدون +)</label>
+                    <input
+                      type="text"
+                      value={supportWhatsapp}
+                      onChange={(e) => setSupportWhatsapp(e.target.value)}
+                      placeholder="201000000000"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+
                 <button
                   type="button"
                   onClick={() => void saveConfig()}
-                  className="w-full py-2.5 bg-[#162542] text-[#F7C137] rounded-lg font-bold text-sm hover:bg-[#0F1B33]"
+                  className="w-full py-3 bg-[#162542] text-[#F7C137] rounded-lg font-bold text-sm hover:bg-[#0F1B33]"
                 >
-                  حفظ كافة الإعدادات والتسعيرة في Supabase
+                  حفظ كافة الإعدادات والتسعيرة وسياسات الحظر
                 </button>
               </section>
             </div>
@@ -1411,7 +1591,20 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2">
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+              {isTempSuspended(inspectDriver) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const id = inspectDriver.profile_id;
+                    setInspectDriver(null);
+                    void clearTempSuspension(id);
+                  }}
+                  className="px-4 py-2 bg-emerald-600 text-white rounded-lg text-xs font-bold"
+                >
+                  فك الحظر المؤقت الآن
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void saveDriverOverrides()}
